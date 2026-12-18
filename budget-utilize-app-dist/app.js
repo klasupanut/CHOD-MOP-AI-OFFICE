@@ -251,8 +251,8 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 function bindEvents() {
-  els.refreshButton.addEventListener("click", loadData);
-  els.retryButton.addEventListener("click", loadData);
+  els.refreshButton.addEventListener("click", () => loadData({ fresh: true }));
+  els.retryButton.addEventListener("click", () => loadData({ fresh: true }));
   els.exportCsvButton.addEventListener("click", exportCurrentCsv);
   els.printPdfButton.addEventListener("click", () => {
     renderPrintReport();
@@ -331,7 +331,7 @@ function scheduleRender(delay = 0) {
 }
 
 async function loadData(options = {}) {
-  const loadOptions = normalizeLoadOptions(options);
+  const loadOptions = options;
   if (loadOptions.selectedView) {
     state.selectedView = loadOptions.selectedView;
   }
@@ -340,19 +340,20 @@ async function loadData(options = {}) {
     : state.selectedTaskId;
   setLoading(true);
   try {
-    const cacheKey = Date.now();
-    const results = await Promise.all(
-      SHEETS.map(async (sheet) => {
-        const url = csvUrl(sheet.gid, cacheKey);
-        const response = await fetch(url, { cache: "no-store" });
-        if (!response.ok) {
-          throw new Error(`${sheet.tab}: HTTP ${response.status}`);
-        }
-        const text = await response.text();
-        const rows = parseCsv(text);
-        return buildSheetModel(sheet, rows);
-      })
-    );
+    const endpoint = apiUrl("/api/sheet-snapshot") + (loadOptions.fresh ? "?fresh=1" : "");
+    const response = await fetch(endpoint, { cache: "no-store", signal: AbortSignal.timeout(25_000) });
+    if (response.status === 401) {
+      throw new Error("กรุณาเข้าสู่ระบบ CHOD OFFICE ใหม่ หรือตรวจสอบสิทธิ์ Projects & Budgets");
+    }
+    const snapshot = await response.json().catch(() => null);
+    if (!response.ok || !snapshot?.rowsByGid || !snapshot.loadedAt) {
+      throw new Error(snapshot?.error || `Budget Sheet: HTTP ${response.status}`);
+    }
+    const missing = SHEETS.filter((sheet) => !Array.isArray(snapshot.rowsByGid[sheet.gid]));
+    if (missing.length) {
+      throw new Error(`ไม่พบแท็บในไฟล์ Budget: ${missing.map((sheet) => sheet.tab).join(", ")}`);
+    }
+    const results = SHEETS.map((sheet) => buildSheetModel(sheet, snapshot.rowsByGid[sheet.gid]));
 
     enrichPersonSummaryTasks(results);
     state.sheets = results;
@@ -360,7 +361,7 @@ async function loadData(options = {}) {
     const budgetSheet = results.find((sheet) => sheet.group === "budget");
     state.budgetRows = budgetSheet?.budgetRows ?? [];
     state.budgetDate = budgetSheet?.budgetDate ?? "";
-    state.lastLoadedAt = new Date();
+    state.lastLoadedAt = new Date(snapshot.loadedAt);
     state.selectedTaskId = preferredTaskId && state.tasks.some((task) => task.id === preferredTaskId)
       ? preferredTaskId
       : state.tasks[0]?.id ?? null;
@@ -380,19 +381,6 @@ async function loadData(options = {}) {
   } catch (error) {
     showError(error);
   }
-}
-
-function normalizeLoadOptions(options) {
-  if (!options || typeof options !== "object") return {};
-  if (Object.prototype.hasOwnProperty.call(options, "preferredTaskId")) return options;
-  return {};
-}
-
-function csvUrl(gid, cacheKey) {
-  if (location.protocol === "http:" || location.protocol === "https:") {
-    return `/api/sheet?gid=${encodeURIComponent(gid)}&cache=${cacheKey}`;
-  }
-  return `http://127.0.0.1:4177/api/sheet?gid=${encodeURIComponent(gid)}&cache=${cacheKey}`;
 }
 
 function apiUrl(path) {
@@ -448,51 +436,6 @@ function updateWriteModeUi() {
   els.newProjectHelper.textContent = selectedPeriod
     ? `ระบบจะบันทึกใต้หัวข้อ “${budgetPeriodLabel(selectedPeriod)}” และตรวจสอบแถวหลังเขียน`
     : "กรุณาเลือก Budget period";
-}
-
-function parseCsv(text) {
-  const rows = [];
-  let row = [];
-  let cell = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const char = text[i];
-    const next = text[i + 1];
-
-    if (char === '"') {
-      if (inQuotes && next === '"') {
-        cell += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-      continue;
-    }
-
-    if (char === "," && !inQuotes) {
-      row.push(cell);
-      cell = "";
-      continue;
-    }
-
-    if ((char === "\n" || char === "\r") && !inQuotes) {
-      if (char === "\r" && next === "\n") {
-        i += 1;
-      }
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-      continue;
-    }
-
-    cell += char;
-  }
-
-  row.push(cell);
-  rows.push(row);
-  return rows.map((items) => items.map((item) => item.trim()));
 }
 
 function buildSheetModel(config, rows) {
@@ -2949,6 +2892,7 @@ async function returnToAppAfterWrite(options = {}) {
   }
   blurActiveElement();
   await loadData({
+    fresh: true,
     preferredTaskId: options.preferredTaskId ?? null,
     selectedView: options.selectedView,
     tablePage: options.tablePage
@@ -4312,12 +4256,16 @@ function setLoading(isLoading) {
 }
 
 function showError(error) {
+  els.app.setAttribute("aria-busy", "false");
   els.loadingPanel.classList.add("hidden");
   els.dashboard.classList.add("hidden");
   els.errorPanel.classList.remove("hidden");
   els.refreshButton.disabled = false;
-  els.exportCsvButton.disabled = false;
-  els.printPdfButton.disabled = false;
+  els.exportCsvButton.disabled = true;
+  els.printPdfButton.disabled = true;
   els.refreshButton.classList.remove("spinning");
-  els.errorText.textContent = `${error.message}. ตรวจสอบสิทธิ์การเปิดอ่านลิงก์ Google Sheet หรือการเชื่อมต่ออินเทอร์เน็ต`;
+  els.sourceStamp.textContent = "เชื่อมต่อ Budget Sheet ไม่สำเร็จ";
+  els.errorText.textContent = error?.name === "TimeoutError"
+    ? "Google Sheets ใช้เวลาตอบกลับนานเกินไป ลองใหม่อีกครั้ง"
+    : error?.message || "ไม่สามารถโหลดข้อมูล Budget Sheet ได้";
 }

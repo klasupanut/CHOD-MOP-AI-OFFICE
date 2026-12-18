@@ -1,4 +1,5 @@
 import "server-only";
+import { budgetSpreadsheetId as spreadsheetId, readBudgetSheetSnapshot } from "./sheet-reader";
 import {
   currentThailandBudgetYear,
   defaultBudgetPeriod,
@@ -85,7 +86,6 @@ export type BudgetUtilizeData = {
   };
 };
 
-const DEFAULT_SPREADSHEET_ID = "1NmVPZkEGxeUvIQYsuoyF7L9Xhjn03zH5RZvDf8UJ2Po";
 const REALIZED_BUDGET_CODES = ["ไม่ระบุ", "1C01", "1C02", "1B02"];
 const PROJECT_STAGE_OPTIONS: Array<{ key: BudgetUtilizeStageKey; label: string }> = [
   { key: "site-survey", label: "Site Survey" },
@@ -141,62 +141,8 @@ const ownerNameMap = new Map<string, string>([
   ["ยุศกล บุญวิเศษ", "Moss"],
 ]);
 
-function spreadsheetId() {
-  return process.env.GOOGLE_SHEET_ID_BUDGET_UTILIZE || DEFAULT_SPREADSHEET_ID;
-}
-
 function sheetUrl() {
   return `https://docs.google.com/spreadsheets/d/${spreadsheetId()}/edit`;
-}
-
-async function fetchCsvRows(gid: string) {
-  const url = `https://docs.google.com/spreadsheets/d/${spreadsheetId()}/export?format=csv&gid=${gid}`;
-  const response = await fetch(url, {
-    cache: "force-cache",
-    next: { revalidate: 300 },
-  });
-  if (!response.ok) {
-    throw new Error(`Budget Utilize Google Sheet request failed (${response.status})`);
-  }
-  const text = new TextDecoder("utf-8").decode(await response.arrayBuffer());
-  return parseCsv(text);
-}
-
-function parseCsv(text: string) {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-    const next = text[index + 1];
-    if (char === "\"") {
-      if (inQuotes && next === "\"") {
-        cell += "\"";
-        index += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (char === "," && !inQuotes) {
-      row.push(cell.trim());
-      cell = "";
-    } else if ((char === "\n" || char === "\r") && !inQuotes) {
-      if (char === "\r" && next === "\n") index += 1;
-      row.push(cell.trim());
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else {
-      cell += char;
-    }
-  }
-
-  if (cell || row.length) {
-    row.push(cell.trim());
-    rows.push(row);
-  }
-  return rows;
 }
 
 function clean(value: unknown) {
@@ -531,13 +477,13 @@ function buildSummary(tasks: BudgetUtilizeTask[], remainingBudget: number) {
 
 export async function getBudgetUtilizeData(): Promise<BudgetUtilizeData> {
   try {
-    const sheetModels = await Promise.all(
-      BUDGET_UTILIZE_SHEETS.map(async (sheet) => {
-        const rows = await fetchCsvRows(sheet.gid);
-        if (sheet.group === "budget") return { sheet, tasks: [] as BudgetUtilizeTask[], budgetRows: parseBudgetRows(rows) };
-        return { sheet, tasks: parseLocationRows(sheet, rows), budgetRows: [] };
-      }),
-    );
+    const snapshot = await readBudgetSheetSnapshot();
+    const sheetModels = BUDGET_UTILIZE_SHEETS.map((sheet) => {
+      const rows = snapshot.rowsByGid[sheet.gid];
+      if (!rows) throw new Error(`Budget Sheet tab is missing: ${sheet.tab}`);
+      if (sheet.group === "budget") return { sheet, tasks: [] as BudgetUtilizeTask[], budgetRows: parseBudgetRows(rows) };
+      return { sheet, tasks: parseLocationRows(sheet, rows), budgetRows: [] };
+    });
 
     const currentBudgetYear = currentThailandBudgetYear();
     const tasks = sheetModels
@@ -551,7 +497,7 @@ export async function getBudgetUtilizeData(): Promise<BudgetUtilizeData> {
         message: "Live Budget Utilize Google Sheet",
         spreadsheetId: spreadsheetId(),
         sheetUrl: sheetUrl(),
-        loadedAt: new Date().toISOString(),
+        loadedAt: snapshot.loadedAt,
       },
       tasks,
       summary: buildSummary(tasks, remainingBudget),

@@ -4,6 +4,12 @@ import path from "node:path";
 import { NextResponse } from "next/server";
 import { getApiUser } from "@/lib/auth/api";
 import {
+  budgetSpreadsheetId as spreadsheetId,
+  BudgetSheetReadError,
+  invalidateBudgetSheetSnapshot,
+  readBudgetSheetSnapshot,
+} from "@/lib/budget-utilize/sheet-reader";
+import {
   columnLetter,
   currentThailandBudgetYear,
   parseBudgetPeriodMarker,
@@ -19,7 +25,6 @@ import { asGooglePrivateKeyError, getGoogleServiceAccountConfig, googleSheetsSco
 import { rejectUnsafeMutationRequest } from "@/lib/security/request-guards";
 
 const assetRoot = path.join(process.cwd(), "budget-utilize-app-dist");
-const DEFAULT_BUDGET_UTILIZE_SHEET_ID = "1NmVPZkEGxeUvIQYsuoyF7L9Xhjn03zH5RZvDf8UJ2Po";
 const writeModeValues = new Set(["enabled", "true", "live", "1"]);
 const allowedLocationSheets = new Map([
   ["1670988984", "CHOD 1"],
@@ -74,10 +79,6 @@ const contentTypes: Record<string, string> = {
   ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
-
-function spreadsheetId() {
-  return process.env.GOOGLE_SHEET_ID_BUDGET_UTILIZE || DEFAULT_BUDGET_UTILIZE_SHEET_ID;
-}
 
 function isWriteModeEnabled() {
   return writeModeValues.has(String(process.env.BUDGET_UTILIZE_WRITE_MODE || "").trim().toLowerCase());
@@ -957,7 +958,7 @@ async function deleteOrphanPersonSummary(payload: Record<string, unknown>) {
 
 function rewriteBudgetUtilizeSource(source: string) {
   return source
-    .replaceAll("/api/sheet", "/api/budget-utilize-app/api/sheet")
+    .replaceAll("/api/sheet-snapshot", "/api/budget-utilize-app/api/sheet-snapshot")
     .replaceAll("/api/write-config", "/api/budget-utilize-app/api/write-config")
     .replaceAll("/api/update-task", "/api/budget-utilize-app/api/update-task")
     .replaceAll("/api/add-project", "/api/budget-utilize-app/api/add-project")
@@ -1012,30 +1013,20 @@ export async function GET(
     return NextResponse.json(writeConfigFor(user));
   }
 
-  if (requested === "api/sheet") {
-    const url = new URL(request.url);
-    const gid = url.searchParams.get("gid");
-    if (!/^\d+$/.test(gid || "")) {
-      return NextResponse.json({ error: "Invalid gid" }, { status: 400 });
-    }
-
-    const upstream = `https://docs.google.com/spreadsheets/d/${spreadsheetId()}/export?format=csv&gid=${gid}`;
-    const upstreamResponse = await fetch(upstream, { cache: "no-store" });
-    if (!upstreamResponse.ok) {
-      return new NextResponse(`Google Sheets export failed: ${upstreamResponse.status}`, {
-        status: upstreamResponse.status,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
+  if (requested === "api/sheet-snapshot") {
+    const headers = { "Cache-Control": "private, no-store" };
+    try {
+      const fresh = new URL(request.url).searchParams.get("fresh") === "1";
+      return NextResponse.json(await readBudgetSheetSnapshot({ fresh }), { headers });
+    } catch (error) {
+      const detail = error instanceof BudgetSheetReadError ? error : undefined;
+      return NextResponse.json({
+        error: detail?.message ?? "Budget Sheet could not be read. Check the Google connection and try again.",
+      }, {
+        status: detail?.httpStatus ?? 502,
+        headers,
       });
     }
-
-    const csv = new TextDecoder("utf-8").decode(await upstreamResponse.arrayBuffer());
-    return new NextResponse(csv, {
-      headers: {
-        "Content-Type": "text/csv; charset=utf-8",
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
   }
 
   const resolved = path.resolve(assetRoot, requested);
@@ -1097,6 +1088,8 @@ export async function POST(
         ok: false,
         error: error instanceof Error ? error.message : "Budget Utilize write failed.",
       }, { status: 400 });
+    } finally {
+      invalidateBudgetSheetSnapshot();
     }
   }
 

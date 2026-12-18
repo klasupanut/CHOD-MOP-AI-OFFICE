@@ -374,7 +374,7 @@ export function ProjectWorkspace({
       <section className="workspace-main-card budget-utilize-live-table-card">
         <div className="workspace-section-title">
           <div><span>LIVE GOOGLE SHEET</span><h2>Budget Utilize work items</h2></div>
-          <small>{budgetUtilizeData.source.message} · cache 5 min · read-only</small>
+          <small>{budgetUtilizeData.source.message} · read-only</small>
         </div>
         <div className="workspace-table-wrap">
           <table className="workspace-table budget-utilize-live-table">

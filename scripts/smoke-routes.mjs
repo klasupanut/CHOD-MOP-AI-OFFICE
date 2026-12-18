@@ -7,6 +7,7 @@ const checks = [
   { path: "/dashboard", status: 307, location: "/login" },
   { path: "/tasks", status: 307, location: "/login" },
   { path: "/projects", status: 307, location: "/login" },
+  { path: "/api/budget-utilize-app/api/sheet-snapshot", status: 401 },
   { path: "/fit-out-project", status: 307, location: "/login" },
   { path: "/renovation", status: 307, location: "/login" },
   { path: "/calendar-schedule", status: 307, location: "/login" },
